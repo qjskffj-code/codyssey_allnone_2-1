@@ -10,8 +10,10 @@ from __future__ import annotations
 import calendar
 import csv
 import heapq
+import json
 import re
 import shutil
+import tempfile
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime
@@ -19,7 +21,13 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from budget_app import validators as v
-from budget_app.errors import ConflictError, DataFileError, NotFoundError, ValidationError
+from budget_app.errors import (
+    ConflictError,
+    DataFileError,
+    ImportAbortedError,
+    NotFoundError,
+    ValidationError,
+)
 from budget_app.models import (
     Budget,
     ImportResult,
@@ -51,7 +59,6 @@ DEFAULT_CATEGORIES: tuple[str, ...] = (
 
 CSV_COLUMNS: tuple[str, ...] = ("date", "type", "category", "amount", "memo", "tags")
 CSV_REQUIRED: tuple[str, ...] = ("date", "type", "category", "amount")
-IMPORT_CHUNK = 1000  # 가져오기 시 한 번에 저장하는 최대 건수
 
 _TX_ID_RE = re.compile(r"TX-(\d+)")
 _RC_ID_RE = re.compile(r"RC-(\d+)")
@@ -315,61 +322,95 @@ class LedgerService:
         atomic_write_text(out, write, newline="")
         return count
 
-    def import_csv(self, src: Path) -> ImportResult:
+    def import_csv(self, src: Path, strict: bool = False) -> ImportResult:
+        """CSV 거래를 일괄 등록한다. '전부 반영' 또는 '하나도 반영 안 함' 둘 중 하나만 일어난다.
+
+        [오류 구분]
+        - 치명적 오류 (파일 없음, UTF-8 아님, 필수 헤더 없음, 따옴표가 깨진 CSV 구조 오류, 저장 실패)
+          → 가져오기 전체 취소. transactions.jsonl 은 한 글자도 바뀌지 않는다(롤백).
+        - 줄 오류 (날짜·금액·타입 형식, 미등록 카테고리, 필수 값 비어 있음, 컬럼 수 불일치)
+          → 기본: 그 줄만 건너뛰고 줄 번호·사유를 보고한 뒤 나머지를 반영.
+          → strict=True: 줄 오류가 1건이라도 있으면 전체 취소.
+
+        [처리 순서]
+        1단계(검증): 파일 끝까지 읽으며 통과한 줄만 임시 파일에 모은다. 거래 파일은 건드리지 않는다.
+        2단계(반영): 1단계가 끝까지 성공했을 때만 '기존 거래 + 새 거래'를 임시 파일에 쓰고
+                     os.replace 로 한 번에 교체한다. 중간에 실패해도 원본은 그대로다.
+        """
         if not src.exists():
             raise NotFoundError(f"가져올 파일이 없습니다: {src}", "경로를 확인하세요. 예: -from import.csv")
         if src.is_dir():
             raise ValidationError(f"가져올 경로가 폴더입니다: {src}", "CSV 파일 경로를 지정하세요.")
         result = ImportResult()
         categories = self.category_names()
-        pending: list[Transaction] = []
 
-        def flush() -> None:
-            if not pending:
-                return
-            ids = self._new_tx_ids(len(pending))
-            self.transactions.add_many(replace(tx, id=new_id) for tx, new_id in zip(pending, ids, strict=True))
-            result.imported += len(pending)
-            pending.clear()
-
-        try:
-            with src.open("r", encoding="utf-8-sig", newline="") as f:  # utf-8-sig: 엑셀 BOM 허용
-                reader = csv.DictReader(f)
-                header = [h.strip() for h in (reader.fieldnames or [])]
-                missing = [c for c in CSV_REQUIRED if c not in header]
-                if missing:
-                    raise ValidationError(
-                        f"CSV 헤더에 필수 컬럼이 없습니다: {', '.join(missing)}",
-                        "첫 줄은 date,type,category,amount,memo,tags 형식이어야 합니다 (README 참고).",
-                    )
-                reader.fieldnames = header
-                for row in reader:
-                    line = reader.line_num
-                    try:
-                        values = {k: (row.get(k) or "").strip() for k in CSV_COLUMNS}
-                        for col in CSV_REQUIRED:
-                            if not values[col]:
-                                raise ValidationError(f"{col} 값이 비어 있습니다")
-                        pending.append(
-                            self.build_transaction("TX-PENDING", categories=categories, **values)
+        # 검증을 통과한 거래를 메모리 대신 임시 파일에 모은다 (대용량 CSV 대비). 끝나면 자동 삭제.
+        with tempfile.TemporaryFile("w+", encoding="utf-8", dir=self.data_dir) as staging:
+            # ---------------- 1단계: 검증
+            try:
+                with src.open("r", encoding="utf-8-sig", newline="") as f:  # utf-8-sig: 엑셀 BOM 허용
+                    reader = csv.DictReader(f, strict=True)  # strict: 따옴표가 깨지면 csv.Error
+                    header = [h.strip() for h in (reader.fieldnames or [])]
+                    missing = [c for c in CSV_REQUIRED if c not in header]
+                    if missing:
+                        raise ImportAbortedError(
+                            f"CSV 헤더에 필수 컬럼이 없습니다: {', '.join(missing)}",
+                            "첫 줄은 date,type,category,amount,memo,tags 형식이어야 합니다 (README 참고).",
                         )
-                    except ValidationError as e:
-                        result.skipped += 1
-                        result.problems.append((line, e.message))
-                        continue
-                    if len(pending) >= IMPORT_CHUNK:
-                        flush()
-        except UnicodeDecodeError:
-            flush()
-            raise ValidationError(
-                f"CSV 파일을 UTF-8로 읽을 수 없습니다: {src}",
-                "엑셀에서 'CSV UTF-8(쉼표로 분리)' 형식으로 다시 저장하세요.",
-            ) from None
-        except csv.Error as e:
-            flush()
-            raise ValidationError(f"CSV 형식 오류: {e}", "따옴표가 짝이 맞는지 확인하세요.") from None
-        flush()
+                    reader.fieldnames = header
+                    for row in reader:
+                        try:
+                            tx = self._parse_import_row(row, header, categories)
+                        except ValidationError as e:
+                            result.skipped += 1
+                            result.problems.append((reader.line_num, e.message))
+                            continue
+                        staging.write(json.dumps(tx.to_dict(), ensure_ascii=False) + "\n")
+                        result.imported += 1
+            except UnicodeDecodeError:
+                raise ImportAbortedError(
+                    f"CSV 파일을 UTF-8로 읽을 수 없습니다: {src}",
+                    "엑셀에서 'CSV UTF-8(쉼표로 분리)' 형식으로 다시 저장하세요.",
+                ) from None
+            except csv.Error as e:
+                raise ImportAbortedError(
+                    f"CSV 구조가 깨져 있습니다 ({reader.line_num}번째 줄 근처: {e})",
+                    "따옴표(\")가 짝이 맞는지, 메모에 쉼표가 있으면 따옴표로 감쌌는지 확인하세요.",
+                ) from None
+
+            if strict and result.problems:
+                result.imported = 0
+                result.committed = False
+                return result  # 줄 오류가 있어 전체 취소 (CLI 가 사유를 출력)
+            if result.imported == 0:
+                result.committed = True
+                return result
+
+            # ---------------- 2단계: 한 번에 반영
+            ids = self._new_tx_ids(result.imported)
+            staging.seek(0)
+
+            def merged() -> Iterator[dict[str, Any]]:
+                for _, record in self.transactions.file.iter_records():  # 기존 거래 그대로
+                    yield record
+                for line, new_id in zip(staging, ids, strict=True):  # 새 거래에 id 부여
+                    yield {**json.loads(line), "id": new_id}
+
+            self.transactions.file.rewrite(merged())
+            result.committed = True
         return result
+
+    def _parse_import_row(self, row: dict[Any, Any], header: list[str], categories: list[str]) -> Transaction:
+        """CSV 한 줄을 검증해 Transaction 으로 만든다. 문제가 있으면 ValidationError (= 줄 오류)."""
+        if None in row:  # DictReader: 헤더보다 값이 많으면 남는 값을 None 키에 담는다
+            raise ValidationError(f"값이 헤더보다 많습니다 (헤더 {len(header)}개)")
+        if any(row.get(col) is None for col in header):  # 값이 모자라면 None 이 채워진다
+            raise ValidationError(f"값이 헤더보다 적습니다 (헤더 {len(header)}개)")
+        values = {k: (row.get(k) or "").strip() for k in CSV_COLUMNS}
+        for col in CSV_REQUIRED:
+            if not values[col]:
+                raise ValidationError(f"{col} 값이 비어 있습니다")
+        return self.build_transaction("TX-PENDING", categories=categories, **values)
 
     # ------------------------------------------------------------------ 보너스: 백업
     def backup(self) -> tuple[Path, list[str]]:

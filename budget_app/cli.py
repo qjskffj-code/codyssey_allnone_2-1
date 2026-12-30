@@ -235,11 +235,16 @@ def cmd_export(args: argparse.Namespace) -> int:
 @command
 def cmd_import(args: argparse.Namespace) -> int:
     svc = open_service(args)
-    result = svc.import_csv(Path(args.source))
+    result = svc.import_csv(Path(args.source), strict=args.strict)
     for line, reason in result.problems[:20]:
-        print(f"  [건너뜀] {line}번째 줄: {reason}")
+        print(f"  [줄 오류] {line}번째 줄: {reason}")
     if len(result.problems) > 20:
         print(f"  ... 외 {len(result.problems) - 20}건")
+    if not result.committed:
+        raise ValidationError(
+            f"-strict 모드에서 줄 오류 {len(result.problems)}건이 발견되어 가져오기를 전체 취소했습니다. 저장된 거래는 없습니다.",
+            "위 줄들을 고친 뒤 다시 실행하거나, 오류 줄만 건너뛰려면 -strict 없이 실행하세요.",
+        )
     print(f"[완료] imported={result.imported}, skipped={result.skipped}")
     return EXIT_OK
 
@@ -416,8 +421,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_filter_options(p)
     p.add_argument(*opt("force"), dest="force", action="store_true", help="같은 이름의 파일이 있으면 덮어쓰기")
 
-    p = _leaf(sub, "import", cmd_import, "CSV 파일의 거래를 일괄 등록", common)
+    p = _leaf(sub, "import", cmd_import, "CSV 파일의 거래를 일괄 등록", common,
+              epilog="치명적 오류(인코딩, 헤더, 깨진 따옴표)는 전체 취소, 줄 오류는 건너뛰고 보고합니다.\n"
+                     "-strict 를 주면 줄 오류가 1건이라도 있을 때 전체 취소합니다.")
     p.add_argument(*opt("from"), dest="source", required=True, metavar="파일.csv")
+    p.add_argument(*opt("strict"), dest="strict", action="store_true",
+                   help="줄 오류가 하나라도 있으면 아무것도 저장하지 않음")
 
     _leaf(sub, "backup", cmd_backup, "저장 파일 전체를 타임스탬프 폴더로 백업 (보너스)", common)
 

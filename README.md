@@ -7,7 +7,7 @@
   <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white">
   <img alt="Standard Library" src="https://img.shields.io/badge/Dependencies-Standard%20Library%20Only-2E7D32?style=flat-square">
   <img alt="Storage" src="https://img.shields.io/badge/Storage-JSONL-000000?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-21%20passed-4EAA25?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-26%20passed-4EAA25?style=flat-square">
   <img alt="CLI" src="https://img.shields.io/badge/Interface-CLI-4EAA25?style=flat-square&logo=gnubash&logoColor=white">
 </p>
 
@@ -23,7 +23,7 @@
 | 저장 | JSONL 파일 4개 (`transactions` / `categories` / `budgets` / `recurring`) + id 번호용 `meta.json` |
 | 구조 | 모델 / 저장소 / 서비스 / CLI 계층으로 모듈 분리 (8개 모듈) |
 | 스트리밍 | 모든 읽기는 `yield` 제너레이터, 목록은 `heapq.nlargest` 로 상위 N건만 메모리에 유지 |
-| 안전성 | 임시 파일에 쓰고 `os.replace` 로 교체, 손상된 줄은 줄 번호와 함께 오류 |
+| 안전성 | 임시 파일에 쓰고 `os.replace` 로 교체, 손상된 줄은 줄 번호와 함께 오류, 깨진 CSV 가져오기는 전체 롤백 |
 | 공통 기능 분리 | 데코레이터 3개: 예외 처리 / 실행 시간 측정 / 실행 로그 |
 | 오류 출력 | 스택트레이스 대신 `[오류] 원인` + `[힌트] 해결 방법`, 종료 코드 0이 아닌 값 |
 | 보너스 | 백업, 반복 내역, 테이블 정렬(한글 폭 계산), 저장 원자성 강화 (4개 모두) |
@@ -86,7 +86,7 @@ python -m budget_app add
 | `update -id ID [-date] [-type] [-category] [-amount] [-memo] [-tags]` | **옵션 방식 (고정)** | 지정한 항목만 수정 |
 | `delete -id ID` | 옵션 | 거래 삭제 |
 | `export -out 파일.csv (-month YYYY-MM \| -from -to) [-force]` | 옵션 | 조건에 맞는 거래를 CSV로 저장 (기간 필수) |
-| `import -from 파일.csv` | 옵션 | CSV 거래 일괄 등록 (잘못된 줄은 건너뛰고 이유 출력) |
+| `import -from 파일.csv [-strict]` | 옵션 | CSV 거래 일괄 등록. 깨진 CSV는 전체 취소, 줄 오류는 건너뛰고 보고 (`-strict` 면 줄 오류 1건에도 전체 취소) |
 | `backup` | - | (보너스) 타임스탬프 폴더로 전체 백업 |
 | `recurring add / list / remove -id / apply -month` | 대화형/옵션 | (보너스) 반복 내역 등록·생성 |
 
@@ -217,11 +217,21 @@ $ python -m budget_app export -out export.csv -from 2024-01-01 -to 2024-02-28 -f
 [완료] export.csv (5 records)
 
 $ python -m budget_app import -from samples/import_with_errors.csv
-  [건너뜀] 6번째 줄: 금액은 0보다 큰 양수여야 합니다.
-  [건너뜀] 7번째 줄: 존재하지 않는 날짜입니다: 2024-02-30
-  [건너뜀] 8번째 줄: 등록되지 않은 카테고리입니다: unknown
-  [건너뜀] 9번째 줄: 허용되지 않은 타입입니다: 'spend'
+  [줄 오류] 6번째 줄: 금액은 0보다 큰 양수여야 합니다.
+  [줄 오류] 7번째 줄: 존재하지 않는 날짜입니다: 2024-02-30
+  [줄 오류] 8번째 줄: 등록되지 않은 카테고리입니다: unknown
+  [줄 오류] 9번째 줄: 허용되지 않은 타입입니다: 'spend'
 [완료] imported=5, skipped=4
+
+$ python -m budget_app import -from samples/import_with_errors.csv -strict
+  [줄 오류] 6번째 줄: 금액은 0보다 큰 양수여야 합니다.
+  ...
+[오류] -strict 모드에서 줄 오류 4건이 발견되어 가져오기를 전체 취소했습니다. 저장된 거래는 없습니다.
+[힌트] 위 줄들을 고친 뒤 다시 실행하거나, 오류 줄만 건너뛰려면 -strict 없이 실행하세요.
+
+$ python -m budget_app import -from broken.csv        # 2번째 줄의 따옴표가 닫히지 않은 파일
+[오류] CSV 구조가 깨져 있습니다 (2번째 줄 근처: unexpected end of data). 가져오기를 전체 취소했습니다(저장된 거래 없음).
+[힌트] 따옴표(")가 짝이 맞는지, 메모에 쉼표가 있으면 따옴표로 감쌌는지 확인하세요.
 ```
 
 `samples/` 폴더에 바로 써 볼 수 있는 CSV 2개가 있습니다. (`import_sample.csv`: 정상 5건, `import_with_errors.csv`: 정상 5건 + 오류 4건)
@@ -283,8 +293,36 @@ date,type,category,amount,memo,tags
 2024-01-05,expense,food,8500,편의점,
 ```
 
-- **import**: 필수 컬럼이 헤더에 없으면 전체를 중단합니다(종료 코드 1). 줄 단위 오류(날짜·금액·타입·미등록 카테고리)는 그 줄만 건너뛰고 줄 번호와 이유를 출력합니다. id는 프로그램이 새로 발급하므로 CSV에 넣지 않습니다. 엑셀에서 저장한 BOM 있는 UTF-8도 읽습니다.
+- **import**: id는 프로그램이 새로 발급하므로 CSV에 넣지 않습니다. 엑셀에서 저장한 BOM 있는 UTF-8도 읽습니다. 오류 처리 기준은 아래 [가져오기 오류 처리와 롤백 정책](#가져오기-오류-처리와-롤백-정책)에 고정해 두었습니다.
 - **export**: `-month` 또는 `-from`/`-to` 중 하나는 반드시 필요합니다(`-month` 와 `-from/-to` 동시 사용은 오류). `-category`, `-type`, `-q`, `-tag` 조건을 함께 쓸 수 있습니다. 같은 이름의 파일이 있으면 덮어쓰지 않고 오류를 내며, `-force` 를 붙여야 덮어씁니다. 저장 순서는 입력된 순서입니다(스트리밍으로 한 건씩 바로 씀).
+
+### 가져오기 오류 처리와 롤백 정책
+
+가져오기는 **"전부 반영" 아니면 "하나도 반영 안 함"** 둘 중 하나만 일어나도록 만들었습니다. 일부만 들어간 채 멈추는 경우가 없습니다.
+
+| 구분 | 해당하는 경우 | 처리 | 종료 코드 |
+|---|---|---|---|
+| **치명적 오류** | 파일 없음, UTF-8이 아님, 필수 헤더(date/type/category/amount) 없음, **따옴표가 닫히지 않는 등 CSV 구조가 깨짐**, 저장 중 디스크 오류 | 가져오기 **전체 취소(롤백)**. 앞쪽 줄이 정상이었어도 하나도 저장하지 않음 | 1 (저장 오류는 3) |
+| **줄 오류** | 날짜·금액·타입 형식 오류, 미등록 카테고리, 필수 값이 빈 칸, 값 개수가 헤더와 다름 | 기본: 그 줄만 건너뛰고 줄 번호·사유를 보고한 뒤 나머지 반영 | 0 |
+| **줄 오류 + `-strict`** | 위 줄 오류가 1건이라도 있음 | 줄 오류 목록을 보여 주고 **전체 취소** | 1 |
+
+**구분한 기준:** 줄 오류는 "그 줄의 값이 틀린 것"이라 다른 줄은 믿을 수 있습니다. 반면 따옴표가 깨지면 그 뒤 줄들의 칸 나누기가 전부 어긋날 수 있어, 어디까지가 정상인지 프로그램이 판단할 수 없습니다. 그래서 구조 오류는 파일 전체를 신뢰하지 않고 취소합니다. 은행 이체 파일처럼 한 건도 틀리면 안 되는 데이터는 `-strict` 로 가져오면 됩니다.
+
+**롤백을 보장하는 방법 (2단계 처리)**
+
+```mermaid
+flowchart LR
+    A[CSV 파일] --> B["1단계 검증<br/>끝까지 읽으며 통과한 줄만<br/>임시 파일에 모음"]
+    B -- 치명적 오류 --> X["전체 취소<br/>거래 파일 그대로"]
+    B -- "-strict 이고 줄 오류 있음" --> X
+    B -- 통과 --> C["2단계 반영<br/>기존 거래 + 새 거래를<br/>임시 파일에 씀"]
+    C -- os.replace --> D[transactions.jsonl 교체]
+    C -- 쓰기 실패 --> X
+```
+
+1. **1단계(검증):** CSV를 끝까지 읽는 동안 `transactions.jsonl` 은 건드리지 않습니다. 통과한 줄은 메모리 대신 임시 파일에 모아서, 큰 CSV도 스트리밍으로 처리합니다.
+2. **2단계(반영):** 1단계가 끝까지 성공했을 때만 "기존 거래 + 새 거래"를 임시 파일에 쓰고 `os.replace` 로 한 번에 교체합니다. 이 단계에서 디스크 오류가 나도 원본은 그대로입니다.
+3. id는 2단계에 들어갈 때 발급합니다. 반영 직전에 실패하면 그 번호는 비어 있게 되지만(예: TX-000006 다음이 TX-000009), id가 겹치는 일은 없습니다.
 
 ---
 
@@ -297,6 +335,7 @@ date,type,category,amount,memo,tags
 | 저장 포맷 | **JSONL** | 위 [저장 파일](#저장-파일-위치와-형식) 참고 |
 | 빈 카테고리 파일 | **안 A: 기본 카테고리 자동 생성** | `food, transport, rent, shopping, culture, allowance, salary, etc` 8개 생성. 마지막 1개 카테고리는 삭제할 수 없게 막아, 사용 중에 카테고리가 0개가 되는 일은 없습니다. |
 | update 방식 | **안 A: 옵션 기반** | `update -id <id> [-date] [-type] [-category] [-amount] [-memo] [-tags]`. 지정한 항목만 바뀌고, 바꿀 항목이 하나도 없으면 오류. |
+| CSV 가져오기 오류 | **치명적 오류는 전체 롤백, 줄 오류는 건너뛰기(`-strict` 면 전체 취소)** | [가져오기 오류 처리와 롤백 정책](#가져오기-오류-처리와-롤백-정책) 참고 |
 | 사용 중 카테고리 삭제 | **기본은 막음 + 대체 카테고리 지정 시 이동 후 삭제** | `-replace` 없이 삭제하면 사용 건수를 알려 주고 거부. `-replace etc` 를 주면 거래·반복 내역을 `etc` 로 옮긴 다음 삭제. |
 | 카테고리 이름 | 앞뒤 공백 제거, 영문은 소문자로 통일 | `Food` 와 `food` 는 같은 카테고리. 쉼표와 `|` 는 사용 불가. |
 | id 발급 | `TX-000001` 부터 1씩 증가 | `meta.json` 에 마지막 번호를 저장해서, 삭제된 id가 다시 쓰이지 않습니다. |
@@ -347,7 +386,7 @@ budget-ledger/
 │   ├── storage.py
 │   └── validators.py
 ├── samples/             # 가져오기 연습용 CSV
-├── tests/               # unittest 자동 테스트 21개
+├── tests/               # unittest 자동 테스트 26개
 ├── .gitignore           # data/, 로그, 캐시 제외
 └── README.md
 ```
@@ -478,7 +517,7 @@ TX-000007 | 2024-02-29 | expense | rent      | 150,000 | 월세    | fixed
 python -m unittest discover -s tests -v
 ```
 
-표준 라이브러리 `unittest` 로 21개 테스트를 작성했고, Python 3.10과 3.13에서 모두 통과했습니다. 각 테스트는 임시 폴더를 저장 폴더로 써서 실제 `data/` 를 건드리지 않습니다.
+표준 라이브러리 `unittest` 로 26개 테스트를 작성했고, Python 3.10과 3.13에서 모두 통과했습니다. 각 테스트는 임시 폴더를 저장 폴더로 써서 실제 `data/` 를 건드리지 않습니다.
 
 | 분류 | 확인 내용 |
 |---|---|
@@ -488,6 +527,7 @@ python -m unittest discover -s tests -v
 | update/delete | 수정·없는 id, 삭제·없는 id, **교체 중 오류가 나도 원본 파일 유지** |
 | category | 사용 중 삭제 차단 → `-replace` 로 이동 후 삭제, 중복 추가 |
 | CSV | 기간 없는 export 거부, export → import 왕복(쉼표 든 메모·태그), 잘못된 줄 건너뛰기 |
+| CSV 롤백 | 정상 줄 뒤에 따옴표가 깨진 CSV, UTF-8 아닌 파일, `-strict` 줄 오류, 반영 중 디스크 오류 → **거래 파일이 바이트 단위로 그대로인지** 확인, 값 개수 불일치는 줄 오류로 처리 |
 | 견고성 | 손상된 줄 번호 보고·종료 코드 3·스택트레이스 없음, `-help` 종료 코드 0, 사용법 오류 2 |
 | 보너스 | 반복 내역 중복 방지·말일 처리, 백업 파일 생성 |
 
@@ -508,7 +548,7 @@ python -m unittest discover -s tests -v
 | category add/list/remove, 사용 중 처리 | ✅ | 삭제 차단 + `-replace` |
 | update(옵션 방식 고정), 없는 id 처리 | ✅ | `cmd_update` |
 | delete `-id`, 없는 id 처리 | ✅ | `cmd_delete` |
-| import/export CSV, 처리 건수 출력, export 기간 필수 | ✅ | `import_csv`, `export_csv` |
+| import/export CSV, 처리 건수 출력, export 기간 필수 | ✅ | `import_csv`, `export_csv` (깨진 CSV 전체 롤백) |
 | Transaction 필드(id/type/date/amount/category/memo/tags), dataclass | ✅ | `models.py` |
 | 클래스 2개 이상 | ✅ | 모델 7개 + 저장소 6개 + 서비스 1개 |
 | 입력 검증(날짜/금액/type/category) | ✅ | `validators.py` |
@@ -532,6 +572,7 @@ python -m unittest discover -s tests -v
 | 삭제한 거래의 id가 다음 추가 때 다시 나옴 | "가장 큰 id + 1"로 발급하면 마지막 거래를 지운 뒤 같은 번호가 재발급됨 | `meta.json` 에 마지막 발급 번호를 저장 |
 | 요약 화면에서 `총 수입`과 `잔액`의 콜론 위치가 어긋남 | 한글은 터미널에서 2칸인데 `len()` 은 1로 셈 | `display_width()` 로 화면 폭을 계산해 맞춤 |
 | `-amount -5` 가 옵션 이름으로 오해될까 걱정 | argparse는 음수처럼 생긴 옵션이 정의돼 있지 않으면 값으로 받음 | 값으로 들어온 뒤 검증 단계에서 "양수여야 합니다" 오류 출력 |
+| (동료평가 #16) 깨진 CSV를 가져오면 앞쪽 정상 줄만 저장된 채 멈출 수 있었음 | 1,000건씩 바로 저장하면서 읽었고, 구조 오류가 나기 전까지 쌓인 줄을 먼저 저장해 버림. 치명적 오류와 줄 오류의 기준도 문서에 없었음 | 검증(1단계)과 반영(2단계)을 분리해 구조 오류면 전체 롤백, 오류 구분 표와 `-strict` 옵션 추가, 롤백 테스트 5개 추가 |
 | 엑셀에서 저장한 CSV를 가져오면 첫 컬럼 이름이 깨짐 | 엑셀의 UTF-8 CSV는 맨 앞에 BOM 문자가 붙음 | `encoding="utf-8-sig"` 로 읽음 |
 
 ---

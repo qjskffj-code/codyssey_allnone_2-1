@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from budget_app.cli import main
-from budget_app.errors import DataFileError, ValidationError
+from budget_app.errors import DataFileError, ImportAbortedError, ValidationError
 from budget_app.models import SearchFilter
 from budget_app.services import LedgerService
 
@@ -192,6 +192,69 @@ class CsvTest(BaseCase):
                        "2024-01-03,expense,nope,1,,\n", encoding="utf-8")
         result = self.svc.import_csv(src)
         self.assertEqual((result.imported, result.skipped), (1, 2))
+
+
+class ImportRollbackTest(BaseCase):
+    """평가 #16 보완: 깨진 CSV는 전체 취소(롤백), 줄 오류는 정책에 따라 처리."""
+
+    HEADER = "date,type,category,amount,memo,tags\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.add("2024-01-01", "income", "salary", 100)
+        self.tx_file = self.dir / "transactions.jsonl"
+        self.original = self.tx_file.read_bytes()
+
+    def write_csv(self, body: str, encoding: str = "utf-8") -> Path:
+        path = Path(self._tmp.name) / "in.csv"
+        path.write_text(self.HEADER + body, encoding=encoding)
+        return path
+
+    def assert_unchanged(self) -> None:
+        self.assertEqual(self.tx_file.read_bytes(), self.original)
+        self.assertEqual(list(self.dir.glob("*.tmp")), [])
+
+    def test_broken_quote_after_valid_rows_rolls_back(self) -> None:
+        src = self.write_csv('2024-03-01,expense,food,1000,ok,\n'
+                             '2024-03-02,expense,food,2000,"닫히지 않은 따옴표,\n'
+                             '2024-03-03,expense,food,3000,ok,\n')
+        with self.assertRaises(ImportAbortedError):
+            self.svc.import_csv(src)
+        self.assert_unchanged()
+
+    def test_non_utf8_rolls_back(self) -> None:
+        src = self.write_csv("2024-03-01,expense,food,1000,가나다,\n", encoding="cp949")
+        code, _, err = self.cli("import", "-from", str(src))
+        self.assertEqual(code, 1)
+        self.assertIn("전체 취소", err)
+        self.assert_unchanged()
+
+    def test_strict_mode_cancels_all_on_row_error(self) -> None:
+        src = self.write_csv("2024-03-01,expense,food,1000,,\n2024-03-02,expense,food,-5,,\n")
+        result = self.svc.import_csv(src, strict=True)
+        self.assertFalse(result.committed)
+        self.assertEqual((result.imported, result.skipped), (0, 1))
+        self.assert_unchanged()
+        code, out, err = self.cli("import", "-from", str(src), "-strict")
+        self.assertEqual(code, 1)
+        self.assertIn("3번째 줄", out)
+        self.assert_unchanged()
+
+    def test_write_failure_keeps_original(self) -> None:
+        src = self.write_csv("2024-03-01,expense,food,1000,,\n")
+        with mock.patch("budget_app.storage.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.svc.import_csv(src)
+        self.assert_unchanged()
+
+    def test_column_count_mismatch_is_row_error(self) -> None:
+        src = self.write_csv("2024-03-01,expense,food,1000,a,b,c\n"
+                             "2024-03-02,expense,food\n"
+                             "2024-03-03,expense,food,3000,,\n")
+        result = self.svc.import_csv(src)
+        self.assertTrue(result.committed)
+        self.assertEqual((result.imported, result.skipped), (1, 2))
+        self.assertEqual(len(self.tx_file.read_text(encoding="utf-8").splitlines()), 2)
 
 
 class RobustnessTest(BaseCase):

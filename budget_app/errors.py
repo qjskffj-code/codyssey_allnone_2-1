@@ -30,6 +30,13 @@ class ConflictError(AppError):
     """사용 중인 카테고리 삭제, 중복 등록처럼 현재 상태와 충돌할 때."""
 
 
+class ImportAbortedError(AppError):
+    """CSV 가져오기의 치명적 오류. 가져오기 전체를 취소하며 저장 파일은 바뀌지 않는다."""
+
+    def __init__(self, message: str, hint: str | None = None) -> None:
+        super().__init__(f"{message}. 가져오기를 전체 취소했습니다(저장된 거래 없음).", hint)
+
+
 class DataFileError(AppError):
     """저장 파일이 손상되었거나 읽기/쓰기에 실패했을 때. 종료 코드 3."""
 

@@ -195,3 +195,4 @@ class ImportResult:
     imported: int = 0
     skipped: int = 0
     problems: list[tuple[int, str]] = field(default_factory=list)  # (CSV 줄 번호, 사유)
+    committed: bool = False  # True: 파일에 반영됨 / False: 전체 취소(롤백)
