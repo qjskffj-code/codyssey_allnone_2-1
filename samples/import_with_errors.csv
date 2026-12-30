@@ -1,0 +1,10 @@
+date,type,category,amount,memo,tags
+2024-01-03,income,allowance,300000,1월 용돈,"monthly,family"
+2024-01-05,expense,food,8500,편의점,
+2024-01-09,expense,culture,14000,영화,"movie,friend"
+2024-01-20,expense,rent,150000,월세,
+2024-01-21,expense,food,0,잘못된금액,
+2024-02-30,expense,food,1000,없는날짜,
+2024-01-22,expense,unknown,1000,없는카테고리,
+2024-01-23,spend,food,1000,잘못된타입,
+2024-02-02,expense,transport,1250,버스,commute
